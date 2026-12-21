@@ -8,7 +8,7 @@ COPY src ./src
 RUN mvn -B -ntp clean package -DskipTests -Djacoco.skip=true
 
 # ---------- runtime stage ----------
-FROM eclipse-temurin:17-jre-alpine
+FROM eclipse-temurin:25-jre-alpine
 RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app
 WORKDIR /opt/app
 COPY --from=build /src/target/spring-boot-web.jar app.jar
