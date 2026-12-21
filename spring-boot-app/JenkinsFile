@@ -1,0 +1,147 @@
+// Build -> Test -> SonarQube + Quality Gate -> Docker image -> Trivy scan -> Push -> GitOps manifest bump
+//
+// Jenkins prerequisites (see README "Jenkins setup"):
+//   Plugins     : Docker Pipeline, SonarQube Scanner
+//   Credentials : docker-cred (user/pass), github (secret text PAT), SonarQube token configured
+//                 under Manage Jenkins > System > SonarQube servers with the name in SONAR_SERVER
+pipeline {
+  agent none
+
+  options {
+    timestamps()
+    disableConcurrentBuilds()
+    buildDiscarder(logRotator(numToKeepStr: '15'))
+    timeout(time: 30, unit: 'MINUTES')
+  }
+
+  environment {
+    APP_DIR       = 'spring-boot-app'
+    MANIFEST_FILE = 'spring-boot-app-manifests/deployment.yml'
+    IMAGE_REPO    = 'fouzan397/improved-cicd'
+    SONAR_SERVER  = 'sonarqube'
+    // Pinned on purpose: Trivy releases/tags were compromised in March 2026 (CVE-2026-33634).
+    // 0.69.3 is a vendor-listed safe version. Never use :latest here.
+    TRIVY_IMAGE   = 'aquasec/trivy:0.69.3'
+    // Maven 3.9 reads MAVEN_ARGS; keep the repo cache inside the workspace so no root is needed
+    MAVEN_ARGS    = '-B -ntp -Dmaven.repo.local=.m2/repository'
+  }
+
+  stages {
+
+    // ---------------------------------------------------------------- build, test, analyse
+    stage('Verify') {
+      // Skip builds triggered by our own manifest commit (prevents an infinite build loop)
+      when { beforeAgent true; not { changelog '.*\\[skip ci\\].*' } }
+      // HOME=/tmp: Jenkins runs this container as a non-root uid with no home directory,
+      // so tools that cache under ~ (Maven, the Sonar scanner) need a writable HOME
+      agent { docker { image 'maven:3.9-eclipse-temurin-17'; args '-e HOME=/tmp' } }
+      stages {
+        stage('Build and Test') {
+          steps {
+            dir(env.APP_DIR) { sh 'mvn verify' }   // compiles, runs unit tests, writes JaCoCo report
+          }
+          post {
+            always { junit allowEmptyResults: true, testResults: "${env.APP_DIR}/target/surefire-reports/*.xml" }
+          }
+        }
+        stage('Static Code Analysis') {
+          steps {
+            dir(env.APP_DIR) {
+              // withSonarQubeEnv injects SONAR_HOST_URL / SONAR_AUTH_TOKEN from the Jenkins config
+              withSonarQubeEnv(env.SONAR_SERVER) {
+                sh '''
+                  mvn org.sonarsource.scanner.maven:sonar-maven-plugin:5.9.0.7382:sonar \
+                    -Dsonar.host.url="$SONAR_HOST_URL" \
+                    -Dsonar.token="$SONAR_AUTH_TOKEN"
+                '''
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // ---------------------------------------------------------------- fail on bad code quality
+    stage('Quality Gate') {
+      when { not { changelog '.*\\[skip ci\\].*' } }
+      steps {
+        // Needs a SonarQube webhook pointing at <jenkins-url>/sonarqube-webhook/
+        timeout(time: 5, unit: 'MINUTES') { waitForQualityGate abortPipeline: true }
+      }
+    }
+
+    // ---------------------------------------------------------------- package, scan, ship
+    stage('Package and Deploy') {
+      when { beforeAgent true; not { changelog '.*\\[skip ci\\].*' } }
+      // This agent needs docker CLI + git. The socket mount gives it control of the host's Docker
+      // daemon, so only trusted people may edit this Jenkinsfile. Kaniko/Buildah avoids that.
+      agent {
+        docker {
+          image 'fouzan397/my-maven-agent:v1'
+          args '--user root -v /var/run/docker.sock:/var/run/docker.sock'
+        }
+      }
+      stages {
+        stage('Build Image') {
+          steps {
+            script {
+              env.IMAGE_TAG = "${env.BUILD_NUMBER}-${(env.GIT_COMMIT ?: 'local').take(7)}"
+              env.IMAGE     = "${env.IMAGE_REPO}:${env.IMAGE_TAG}"
+            }
+            dir(env.APP_DIR) { sh 'docker build --pull -t "$IMAGE" .' }
+          }
+        }
+
+        stage('Image Scan (Trivy)') {
+          steps {
+            sh '''
+              # Report HIGH findings, fail the build on CRITICAL ones that have a fix available
+              docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ \
+                "$TRIVY_IMAGE" image --no-progress --ignore-unfixed --severity HIGH --exit-code 0 "$IMAGE"
+              docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ \
+                "$TRIVY_IMAGE" image --no-progress --ignore-unfixed --severity CRITICAL --exit-code 1 "$IMAGE"
+            '''
+          }
+        }
+
+        stage('Push Image') {
+          steps {
+            script {
+              docker.withRegistry('https://index.docker.io/v1/', 'docker-cred') {
+                docker.image(env.IMAGE).push()
+              }
+            }
+          }
+        }
+
+        stage('Update Deployment Manifest') {
+          steps {
+            withCredentials([string(credentialsId: 'github', variable: 'GITHUB_TOKEN')]) {
+              sh '''
+                set -eu
+                git config --global --add safe.directory "$WORKSPACE"
+                git config user.email "fouzanmasood@gmail.com"
+                git config user.name  "jenkins-ci"
+
+                # Work from the newest main so the push is a fast-forward
+                git fetch origin main
+                git checkout -B gitops origin/main
+
+                sed -i -E "s|image: ${IMAGE_REPO}:.*|image: ${IMAGE_REPO}:${IMAGE_TAG}|" "$MANIFEST_FILE"
+
+                if git diff --quiet; then
+                  echo "Manifest already up to date"
+                else
+                  git add "$MANIFEST_FILE"
+                  git commit -m "ci: deploy ${IMAGE_TAG} [skip ci]"
+                  AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\\n')
+                  git -c http.extraheader="Authorization: Basic ${AUTH}" push origin HEAD:main
+                fi
+              '''
+            }
+          }
+        }
+      }
+    }
+  }
+}

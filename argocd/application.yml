@@ -1,0 +1,22 @@
+# kubectl apply -f argocd/application.yml
+# Must live in the namespace where Argo CD runs (commonly "argocd").
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: spring-boot-app
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Saphona/Improved-cicd.git
+    targetRevision: main
+    path: spring-boot-app-manifests
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: spring-boot-app
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+    - CreateNamespace=true
