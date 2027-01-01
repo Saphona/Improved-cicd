@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: spring-boot-app
-        image: fouzan397/improved-cicd:35   # rewritten by the Jenkins pipeline on every build
+        image: fouzan397/improved-cicd:6-f9c006d
         imagePullPolicy: IfNotPresent
         ports:
         - name: http
